@@ -51,3 +51,6 @@ results/
 *.tif
 *.tiff
 
+# Curated README documentation assets
+!assets/
+!assets/*.jpg
