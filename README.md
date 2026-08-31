@@ -28,10 +28,12 @@ The same raw mask is reorganized into three nested learning objectives:
 | **L2: grouped regions** | background / Target / Danger | `4,5 → Target`; `7,8 → Danger` | Group the retained raw labels into two internal learning classes |
 | **L3: fine anatomy** | background / TZ / CG | `4 → TZ`; `5 → CG` | Resolve the final prostate tissue classes |
 
-The raw labels are dataset-specific. The retained code groups labels `7` and
-`8` into an internal class named **Danger**, but does not document their
-anatomical or clinical meaning. This repository therefore does not assign them
-unsupported organ names or risk interpretations.
+The official dataset ontology maps labels `1–8` to bladder, bone, obturator
+internus, transition zone, central gland, rectum, seminal vesicle, and
+neurovascular bundle. The retained code groups labels `7` and `8` under the
+internal name **Danger** for L2, but that implementation label is not a clinical
+risk classification. At L2 and L3, structures outside the mappings shown above
+are treated as background.
 
 This is therefore more precise than calling the project a complete pelvic
 multi-organ segmenter: the finest output distinguishes TZ and CG, while other
@@ -106,6 +108,22 @@ The code automatically uses CUDA when available and otherwise runs on CPU.
 
 ## Prepare authorized data
 
+This project uses the public **Male Pelvic MR Dataset 2**, published on Zenodo
+as [Cross-institution Male Pelvic Structures](https://doi.org/10.5281/zenodo.7013610).
+The official record describes 589 T2-weighted MRI volumes from seven studies,
+with manually reviewed annotations for eight pelvic structures. It also
+provides `trial.txt` and `institution.txt` for study and institution indexing.
+
+The Zenodo record requests acknowledgement of the associated work:
+[Li et al., “Prototypical few-shot segmentation for cross-institution male
+pelvic structures with spatial registration”](https://doi.org/10.1016/j.media.2023.102935).
+
+The dataset is publicly downloadable, but the current Zenodo record does not
+display an explicit entry in its **Rights → License** field. Public access is
+therefore not treated here as an MIT grant or unrestricted redistribution
+permission. Download the data from the official record, retain its attribution,
+and verify the applicable terms before use or redistribution.
+
 Place paired image and mask NIfTI volumes under `data/`. Files are discovered
 recursively; image filenames must contain `image` or `img`, while masks must
 contain `mask` or `seg`.
@@ -143,9 +161,9 @@ With the default integer split calculation, at least seven paired volumes are
 needed to place one case in both validation and testing. Smaller datasets can
 produce empty loaders and require changes to the split logic.
 
-The MRI sequence and raw-label ontology are not encoded in the public source.
-Use only data whose acquisition, labels, and reuse conditions you understand
-and are authorized to process.
+The code itself uses numeric labels rather than anatomical names. The sequence
+and ontology stated above come from the official dataset record; retain that
+mapping when preparing NIfTI pairs.
 
 ## Train
 
@@ -202,8 +220,9 @@ settings must match.
 - This is a 2D research implementation, not a 3D segmentation network.
 - It is prostate-centric and does not produce fine labels for every pelvic
   organ or tissue.
-- The public source does not identify the MRI sequence or the anatomical names
-  of raw labels `7` and `8`.
+- The code calls the L2 group formed from seminal-vesicle and neurovascular-
+  bundle labels **Danger**; this is only an internal class name and must not be
+  interpreted as a clinical risk label.
 - Data, checkpoints, full quantitative results, and the original coursework
   report are not distributed.
 - The displayed comparison is one qualitative example and cannot establish
@@ -233,10 +252,16 @@ shasum -a 256 -c SOURCE_CHECKSUMS.sha256
 
 ## Data and license
 
-The original NIfTI data, model checkpoints, generated result directories,
-course instructions, and full report are excluded. The two images in `assets/`
-are retained only to explain the method and show a qualitative output; they are
-not a reusable medical dataset and do not grant rights to the underlying MRI.
+The public Cross-institution Male Pelvic Structures NIfTI data is not
+redistributed in this repository; obtain it from the official Zenodo record.
+Model checkpoints, generated result directories, course instructions, and the
+full report are also excluded. The two images in `assets/` are retained only to
+explain the method and show a qualitative output; they are not a reusable
+medical dataset and do not grant rights to the underlying MRI.
 
-No open-source license is currently granted. See [`NOTICE.md`](NOTICE.md) and
-[`LICENSE_PENDING.md`](LICENSE_PENDING.md) before reuse.
+The independently authored Python source in `data.py`, `model.py`, `run.py`,
+`test.py`, and `utils.py` is available under the [MIT License](LICENSE). The
+MIT License does **not** cover the original or processed MRI data, medical-image
+pixels or figures in `assets/`, coursework materials, model outputs, or
+third-party dependencies. See [NOTICE.md](NOTICE.md) for the complete scope and
+exclusions.
