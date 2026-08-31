@@ -1,0 +1,13 @@
+cff-version: 1.2.0
+message: "If you use this research code, please cite this repository and the source dataset paper listed in the README."
+title: "Hierarchical Pelvic MRI Segmentation"
+type: software
+authors:
+  - name: "zjy5566"
+repository-code: "https://github.com/zjy5566/hierarchical-pelvic-mri-segmentation"
+license: MIT
+keywords:
+  - medical image segmentation
+  - pelvic MRI
+  - deep supervision
+  - hierarchical segmentation

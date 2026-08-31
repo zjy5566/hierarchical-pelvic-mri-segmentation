@@ -1,5 +1,8 @@
 # Hierarchical Pelvic MRI Segmentation
 
+[![CI](https://github.com/zjy5566/hierarchical-pelvic-mri-segmentation/actions/workflows/ci.yml/badge.svg)](https://github.com/zjy5566/hierarchical-pelvic-mri-segmentation/actions/workflows/ci.yml)
+[![License: MIT (code)](https://img.shields.io/badge/code%20license-MIT-blue.svg)](LICENSE)
+
 A 2D PyTorch pipeline for coarse-to-fine, prostate-centric pelvic MRI
 segmentation with deep supervision, optional hierarchical guidance, and
 cross-level consistency.
@@ -16,7 +19,10 @@ regions, and fine TZ/CG masks.
 *Qualitative Level 3 comparison on one selected MRI slice. Red denotes TZ and
 cyan denotes CG. The columns show ground truth, M0 Baseline, M1 Implicit,
 M2 Guided, and M3 Proposed. This image demonstrates output behaviour; it is not
-a numerical benchmark or a claim of clinical performance.*
+a numerical benchmark or a claim of clinical performance. The underlying MRI
+comes from [Cross-institution Male Pelvic Structures](https://doi.org/10.5281/zenodo.7013610);
+cite the associated [Li et al. paper](https://doi.org/10.1016/j.media.2023.102935).
+The medical-image pixels are not covered by this repository's MIT License.*
 
 ## What is hierarchical here?
 
@@ -47,7 +53,9 @@ labelled structures contribute only to the coarser objectives.
 
 *The shared 2D U-Net produces L1, L2, and L3 logits at progressively higher
 decoder resolutions. When guidance is enabled, each coarser softmax prediction
-is upsampled and concatenated with the next decoder feature map.*
+is upsampled and concatenated with the next decoder feature map. This
+author-created architecture diagram is distributed under the repository's MIT
+License.*
 
 `DeepSupervisionUNet` uses one encoder-decoder rather than three independent
 cascaded networks:
@@ -88,6 +96,8 @@ explicit guidance, and the consistency penalty.
 
 ## Quick start
 
+Python **3.10-3.12** is supported.
+
 ```bash
 git clone https://github.com/zjy5566/hierarchical-pelvic-mri-segmentation.git
 cd hierarchical-pelvic-mri-segmentation
@@ -105,6 +115,12 @@ On Windows, activate the environment with:
 ```
 
 The code automatically uses CUDA when available and otherwise runs on CPU.
+Run the data-free checks with:
+
+```bash
+python -m pip install -r requirements-dev.txt
+python -m pytest
+```
 
 ## Prepare authorized data
 
@@ -125,8 +141,10 @@ permission. Download the data from the official record, retain its attribution,
 and verify the applicable terms before use or redistribution.
 
 Place paired image and mask NIfTI volumes under `data/`. Files are discovered
-recursively; image filenames must contain `image` or `img`, while masks must
-contain `mask` or `seg`.
+recursively. Filenames may use `image`/`img` and
+`mask`/`seg`/`segmentation`/`label`, including the source-style
+`*_img.nii`/`*_mask.nii` convention. Role-specific directories such as
+`imagesTr/` and `labelsTr/` are also supported.
 
 ```text
 hierarchical-pelvic-mri-segmentation/
@@ -139,11 +157,13 @@ hierarchical-pelvic-mri-segmentation/
 └── test.py
 ```
 
-The retained loader sorts image and mask paths independently and pairs them by
-position. Verify the sorted filenames before training; matching counts alone do
-not guarantee correct case pairing. It does not verify case IDs, shapes,
-affines, or orientations, so every pair must already be spatially aligned and
-must share the same slice axis.
+The loader removes the image/mask role marker and pairs volumes by normalized
+case ID; it never pairs independently sorted lists by position. Duplicate,
+unclassified, or unmatched cases stop with a descriptive error. AppleDouble
+(`._*`) and `__MACOSX` files are ignored. Each pair must contain two 3D volumes
+with equal shapes and numerically matching NIfTI affines; these conditions are
+validated before slice scanning. The loader does not resample differing
+orientations, so prepare already aligned image-mask pairs.
 
 ### Preprocessing
 
@@ -158,8 +178,8 @@ must share the same slice axis.
   (`±15` pixels), and scaling (`0.9–1.1`).
 
 With the default integer split calculation, at least seven paired volumes are
-needed to place one case in both validation and testing. Smaller datasets can
-produce empty loaders and require changes to the split logic.
+needed to place one case in both validation and testing. The loader now stops
+with an actionable error when the selected split would be empty.
 
 The code itself uses numeric labels rather than anatomical names. The sequence
 and ontology stated above come from the official dataset record; retain that
@@ -171,16 +191,17 @@ mapping when preparing NIfTI pairs.
 python run.py
 ```
 
-The retained default configuration trains **M0 Baseline only**. To run the full
-ablation, enable the commented configurations at the bottom of `run.py`:
+The default configuration trains **M0 Baseline only**. Paths, hyperparameters,
+workers, seed, and experiment selection are available from the command line:
 
-```python
-experiments = [
-    ('M0_Baseline', 'baseline', False, 0.0),
-    ('M1_Implicit', 'proposed', False, 0.0),
-    ('M2_Guided',   'proposed', True,  0.0),
-    ('M3_Proposed', 'proposed', True,  CONSISTENCY_W),
-]
+```bash
+python run.py \
+  --data-dir data \
+  --history-dir history \
+  --epochs 50 \
+  --batch-size 16 \
+  --seed 42 \
+  --experiments M0_Baseline M1_Implicit M2_Guided M3_Proposed
 ```
 
 The bundled settings use Adam, learning rate `1e-4`, batch size `16`, and
@@ -189,19 +210,21 @@ best checkpoint for each experiment is written to `history/`.
 
 ## Evaluate and visualize
 
-Enable the matching entries in `test_configs` at the bottom of `test.py`, then
-run:
-
 ```bash
-python test.py
+python test.py \
+  --data-dir data \
+  --history-dir history \
+  --output-dir test_results \
+  --seed 42 \
+  --experiments M0_Baseline M1_Implicit M2_Guided M3_Proposed
 ```
 
 Evaluation loads the corresponding checkpoints from `history/`, prints
-per-class Dice and IoU, and saves an L3 overlay comparison for up to ten
-unseeded random test slices in `test_results/`. Because testing retains every
-slice, the sample can include background-only images. Checkpoint names include
-the experiment name, learning rate, and epoch count, so training and evaluation
-settings must match.
+per-class Dice and IoU using two classes for L1 and three for L2/L3, and saves
+an L3 overlay comparison for up to ten deterministically sampled test slices in
+`test_results/`. Because testing retains every slice, the sample can include
+background-only images. Checkpoint names include the experiment name, learning
+rate, and epoch count, so training and evaluation settings must match.
 
 ## Code map
 
@@ -212,8 +235,11 @@ settings must match.
 | `utils.py` | Dice/IoU metrics, focal and Dice losses, cross-level consistency, and result plotting |
 | `run.py` | Experiment configuration, training, validation, checkpointing, and learning-rate scheduling |
 | `test.py` | Checkpoint loading, quantitative evaluation, and qualitative L3 comparison |
+| `tests/` | Synthetic NIfTI pairing/validation and tensor/model smoke tests |
 | `assets/` | Architecture and qualitative segmentation figures used in this README |
-| `SOURCE_CHECKSUMS.sha256` | Integrity record for the five retained Python source files |
+| `.github/workflows/ci.yml` | Data-free test matrix for Python 3.10-3.12 |
+| `ORIGINAL_SOURCE_CHECKSUMS.sha256` | Integrity record for the initially published coursework-derived source |
+| `SOURCE_CHECKSUMS.sha256` | Integrity record for the current five Python source files |
 
 ## Scope and limitations
 
@@ -227,26 +253,29 @@ settings must match.
   report are not distributed.
 - The displayed comparison is one qualitative example and cannot establish
   generalization or statistical superiority.
-- `test.py` currently requests three-class metrics at every level even though
-  L1 has two output classes. L1 class-wise and foreground-mean results should
-  not be reported without correcting that evaluator configuration.
 - Empty-class slices receive a smoothed score of `1`; slice-wise averages
   should therefore be interpreted carefully.
 - The implementation is not clinically validated and must not be used for
   diagnosis or treatment decisions.
 
 <details>
-<summary>Preserved-source notes</summary>
+<summary>Source provenance and integrity</summary>
 
-The five Python files are retained byte-for-byte from the selected submitted
-project folder. Their architecture, labels, split logic, paths, hyperparameters,
-and evaluation behaviour have not been rewritten for this public copy.
+The project began from five Python files in the author's submitted project
+folder. `ORIGINAL_SOURCE_CHECKSUMS.sha256` preserves the byte-level hashes of
+that initially published source. The public version now adds defensive case-ID
+pairing, geometry validation, deterministic experiment controls, a CLI, and a
+correct two-class L1 evaluator without changing the model's intended hierarchy.
 
-Verify them with:
+Verify the current state with:
 
 ```bash
 shasum -a 256 -c SOURCE_CHECKSUMS.sha256
 ```
+
+`ORIGINAL_SOURCE_CHECKSUMS.sha256` is an archival manifest for a checkout of
+the initially published source; it is not expected to match the improved files
+in the current branch.
 
 </details>
 
@@ -255,13 +284,14 @@ shasum -a 256 -c SOURCE_CHECKSUMS.sha256
 The public Cross-institution Male Pelvic Structures NIfTI data is not
 redistributed in this repository; obtain it from the official Zenodo record.
 Model checkpoints, generated result directories, course instructions, and the
-full report are also excluded. The two images in `assets/` are retained only to
-explain the method and show a qualitative output; they are not a reusable
-medical dataset and do not grant rights to the underlying MRI.
+full report are also excluded. `assets/segmentation-comparison.jpg` is retained
+to show one qualitative output; it is not a reusable medical dataset and does
+not grant rights to the underlying MRI. The author-created
+`assets/hierarchical-unet-architecture.jpg` is part of the MIT-licensed project
+documentation.
 
-The independently authored Python source in `data.py`, `model.py`, `run.py`,
-`test.py`, and `utils.py` is available under the [MIT License](LICENSE). The
-MIT License does **not** cover the original or processed MRI data, medical-image
-pixels or figures in `assets/`, coursework materials, model outputs, or
-third-party dependencies. See [NOTICE.md](NOTICE.md) for the complete scope and
-exclusions.
+The independently authored code, tests, and architecture diagram are available
+under the [MIT License](LICENSE). The MIT License does **not** cover the
+original or processed MRI data, medical-image pixels in the qualitative figure,
+coursework materials, model outputs derived from external data, or third-party
+dependencies. See [NOTICE.md](NOTICE.md) for the complete scope and exclusions.

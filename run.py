@@ -1,72 +1,100 @@
-import os
-import time
+"""Train baseline or hierarchical pelvic MRI segmentation models."""
+
+from __future__ import annotations
+
+import argparse
 import datetime
+import time
+from pathlib import Path
+
 import torch
-import torch.nn as nn
 import torch.optim as optim
 from torch.utils.data import DataLoader
-import numpy as np
-import random
 
 from data import PelvicDataset
 from model import BaseUNet, DeepSupervisionUNet
-from utils import HierarchicalConsistencyLoss, ComboLoss, calculate_dice, plot_history
+from utils import (
+    ComboLoss,
+    HierarchicalConsistencyLoss,
+    calculate_dice,
+    plot_history,
+    seed_everything,
+    seed_worker,
+)
 
-# === Configuration ===
-DATA_DIR = './data' 
-HISTORY_DIR = './history'
-DEVICE = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
-# === Hyperparameters ===
-BATCH_SIZE = 16
-LR = 1e-4     # 1e-3 5e-4    
-EPOCHS = 50      
-NUM_WORKERS = 8
-
-# Loss Weights
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 L1_W = 0.2
-L2_W = 0.5 
+L2_W = 0.5
 L3_W = 1.0
 CONSISTENCY_W = 1.0
+EXPERIMENTS = {
+    "M0_Baseline": ("baseline", False, 0.0),
+    "M1_Implicit": ("proposed", False, 0.0),
+    "M2_Guided": ("proposed", True, 0.0),
+    "M3_Proposed": ("proposed", True, CONSISTENCY_W),
+}
+
 
 def format_time(seconds):
     return str(datetime.timedelta(seconds=int(seconds)))
 
+
+def _loader(dataset, batch_size, shuffle, workers, seed, device):
+    generator = torch.Generator().manual_seed(seed)
+    return DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=shuffle,
+        num_workers=workers,
+        pin_memory=device.type == "cuda",
+        worker_init_fn=seed_worker,
+        generator=generator,
+        persistent_workers=workers > 0,
+    )
+
+
 def train_epoch(model, loader, optimizer, criterion, epoch_idx, device, is_baseline=False):
     model.train()
     tracker = {
-        'loss_total': 0.0, 'loss_l1': 0.0, 'loss_l2': 0.0, 'loss_l3': 0.0,
-        'dice_l1': 0.0, 'dice_l2': 0.0, 'dice_l3': 0.0,
-        'base_loss': 0.0, 'base_dice': 0.0 
+        "loss_total": 0.0,
+        "loss_l1": 0.0,
+        "loss_l2": 0.0,
+        "loss_l3": 0.0,
+        "dice_l1": 0.0,
+        "dice_l2": 0.0,
+        "dice_l3": 0.0,
+        "base_loss": 0.0,
+        "base_dice": 0.0,
     }
     total_steps = len(loader)
+    if total_steps == 0:
+        raise ValueError("Training loader is empty")
     start_time = time.time()
-    
+
     for step, (imgs, masks) in enumerate(loader):
         imgs = imgs.to(device)
-        masks = [m.to(device) for m in masks]
+        masks = [mask.to(device) for mask in masks]
         target_l3 = masks[2]
-        
+
         optimizer.zero_grad()
         outputs = model(imgs)
-        
         if is_baseline:
             loss = criterion(outputs, target_l3)
             pred_fine = outputs
-            tracker['base_loss'] += loss.item()
-            tracker['base_dice'] += calculate_dice(pred_fine, target_l3)
+            tracker["base_loss"] += loss.item()
+            tracker["base_dice"] += calculate_dice(pred_fine, target_l3)
         else:
             loss, sub_losses = criterion(outputs, masks)
             loss_l1, loss_l2, loss_l3 = sub_losses
             pred_l1, pred_l2, pred_l3 = outputs
-            
-            tracker['loss_total'] += loss.item()
-            tracker['loss_l1'] += loss_l1.item()
-            tracker['loss_l2'] += loss_l2.item()
-            tracker['loss_l3'] += loss_l3.item()
-            tracker['dice_l1'] += calculate_dice(pred_l1, masks[0])
-            tracker['dice_l2'] += calculate_dice(pred_l2, masks[1])
-            tracker['dice_l3'] += calculate_dice(pred_l3, masks[2])
+            tracker["loss_total"] += loss.item()
+            tracker["loss_l1"] += loss_l1.item()
+            tracker["loss_l2"] += loss_l2.item()
+            tracker["loss_l3"] += loss_l3.item()
+            tracker["dice_l1"] += calculate_dice(pred_l1, masks[0])
+            tracker["dice_l2"] += calculate_dice(pred_l2, masks[1])
+            tracker["dice_l3"] += calculate_dice(pred_l3, masks[2])
 
         loss.backward()
         optimizer.step()
@@ -74,108 +102,199 @@ def train_epoch(model, loader, optimizer, criterion, epoch_idx, device, is_basel
         if (step + 1) % 100 == 0:
             elapsed = time.time() - start_time
             speed = (step + 1) / elapsed
-            eta = (total_steps - (step + 1)) / speed
+            eta = (total_steps - step - 1) / speed
             if is_baseline:
-                curr_dice = calculate_dice(pred_fine, target_l3)
-                print(f"[Ep {epoch_idx+1}] Step {step+1} | Loss: {loss.item():.4f} | Dice: {curr_dice:.4f} | ETA: {format_time(eta)}")
+                current_dice = calculate_dice(pred_fine, target_l3)
             else:
-                curr_dice = calculate_dice(pred_l3, masks[2])
-                print(f"[Ep {epoch_idx+1}] Step {step+1} | Loss: {loss.item():.4f} | Dice: {curr_dice:.4f} | ETA: {format_time(eta)}")
-            
-    avg_tracker = {k: v / total_steps for k, v in tracker.items()}
-    epoch_time = time.time() - start_time
-    return avg_tracker, epoch_time
+                current_dice = calculate_dice(pred_l3, masks[2])
+            print(
+                f"[Ep {epoch_idx + 1}] Step {step + 1} | "
+                f"Loss: {loss.item():.4f} | Dice: {current_dice:.4f} | "
+                f"ETA: {format_time(eta)}"
+            )
 
-def validate_epoch(model, loader, criterion, epoch_idx, device, is_baseline=False):
+    return {key: value / total_steps for key, value in tracker.items()}, time.time() - start_time
+
+
+def validate_epoch(model, loader, criterion, device, is_baseline=False):
     model.eval()
-    tracker = { 'loss_total': 0.0, 'dice_l3': 0.0 }
+    if len(loader) == 0:
+        raise ValueError("Validation loader is empty")
+    total_loss = 0.0
+    total_dice = 0.0
     with torch.no_grad():
-        for step, (imgs, masks) in enumerate(loader):
+        for imgs, masks in loader:
             imgs = imgs.to(device)
-            masks = [m.to(device) for m in masks]
-            target_l3 = masks[2]
+            masks = [mask.to(device) for mask in masks]
             outputs = model(imgs)
             if is_baseline:
-                loss = criterion(outputs, target_l3)
+                loss = criterion(outputs, masks[2])
                 pred_fine = outputs
             else:
                 loss, _ = criterion(outputs, masks)
                 pred_fine = outputs[2]
-            tracker['loss_total'] += loss.item()
-            tracker['dice_l3'] += calculate_dice(pred_fine, target_l3)
-    avg_loss = tracker['loss_total'] / len(loader)
-    avg_dice = tracker['dice_l3'] / len(loader)
-    epoch_time = 0 
-    return avg_loss, avg_dice, epoch_time
+            total_loss += loss.item()
+            total_dice += calculate_dice(pred_fine, masks[2])
+    return total_loss / len(loader), total_dice / len(loader)
 
-def run_experiment(exp_name, mode, guidance, cons_w):
-    full_exp_name = f"{exp_name}_lr{LR}_ep{EPOCHS}"
-    print(f"\n{'='*20} Starting: {full_exp_name} {'='*20}")
-    
-    if not os.path.exists(DATA_DIR):
-        print(f"ERROR: Data dir not found at {DATA_DIR}")
-        return
 
-    train_set = PelvicDataset(DATA_DIR, mode='train')
-    val_set = PelvicDataset(DATA_DIR, mode='val')
-    train_loader = DataLoader(train_set, batch_size=BATCH_SIZE, shuffle=True, num_workers=NUM_WORKERS, pin_memory=False)
-    val_loader = DataLoader(val_set, batch_size=BATCH_SIZE, shuffle=False, num_workers=NUM_WORKERS, pin_memory=False)
-    
-    is_baseline = (mode == 'baseline')
+def run_experiment(
+    exp_name,
+    mode,
+    guidance,
+    consistency_weight,
+    *,
+    data_dir,
+    history_dir,
+    batch_size,
+    lr,
+    epochs,
+    workers,
+    seed,
+    device=DEVICE,
+):
+    """Train one configured experiment and save its best checkpoint."""
+    full_exp_name = f"{exp_name}_lr{lr}_ep{epochs}"
+    print(f"\n{'=' * 20} Starting: {full_exp_name} {'=' * 20}")
+    # Reset every experiment so ablations start from comparable RNG states.
+    seed_everything(seed)
+
+    train_set = PelvicDataset(data_dir, mode="train", seed=seed)
+    val_set = PelvicDataset(data_dir, mode="val", seed=seed)
+    train_loader = _loader(train_set, batch_size, True, workers, seed, device)
+    val_loader = _loader(val_set, batch_size, False, workers, seed, device)
+
+    is_baseline = mode == "baseline"
     if is_baseline:
-        model = BaseUNet(n_channels=1, n_classes=3, start_filts=32).to(DEVICE)
-        criterion = ComboLoss(n_classes=3).to(DEVICE)
+        model = BaseUNet(n_channels=1, n_classes=3, start_filts=32).to(device)
+        criterion = ComboLoss(n_classes=3).to(device)
     else:
-        model = DeepSupervisionUNet(n_channels=1, start_filts=32, use_guidance=guidance).to(DEVICE)
-        criterion = HierarchicalConsistencyLoss(weights=[L1_W, L2_W, L3_W], consistency_weight=cons_w).to(DEVICE)
-        
-    optimizer = optim.Adam(model.parameters(), lr=LR)
-    scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='max', factor=0.5, patience=5)
-    
-    history = {'train_loss': [], 'train_fine_dice': [], 'val_loss': [], 'val_fine_dice': []}
-    best_dice = 0.0
-    save_path = os.path.join(HISTORY_DIR, f"{full_exp_name}_best.pth")
-    os.makedirs(HISTORY_DIR, exist_ok=True)
+        model = DeepSupervisionUNet(
+            n_channels=1,
+            start_filts=32,
+            use_guidance=guidance,
+        ).to(device)
+        criterion = HierarchicalConsistencyLoss(
+            weights=[L1_W, L2_W, L3_W],
+            consistency_weight=consistency_weight,
+        ).to(device)
+
+    optimizer = optim.Adam(model.parameters(), lr=lr)
+    scheduler = optim.lr_scheduler.ReduceLROnPlateau(
+        optimizer,
+        mode="max",
+        factor=0.5,
+        patience=5,
+    )
+    history = {
+        "train_loss": [],
+        "train_fine_dice": [],
+        "val_loss": [],
+        "val_fine_dice": [],
+    }
+    best_dice = float("-inf")
+    history_dir = Path(history_dir)
+    history_dir.mkdir(parents=True, exist_ok=True)
+    save_path = history_dir / f"{full_exp_name}_best.pth"
     total_start_time = time.time()
 
-    for epoch in range(EPOCHS):
-        t_metrics, t_time = train_epoch(model, train_loader, optimizer, criterion, epoch, DEVICE, is_baseline)
-        v_loss, v_dice, v_time = validate_epoch(model, val_loader, criterion, epoch, DEVICE, is_baseline)
-        scheduler.step(v_dice)
-        
+    for epoch in range(epochs):
+        train_metrics, _ = train_epoch(
+            model,
+            train_loader,
+            optimizer,
+            criterion,
+            epoch,
+            device,
+            is_baseline,
+        )
+        val_loss, val_dice = validate_epoch(
+            model,
+            val_loader,
+            criterion,
+            device,
+            is_baseline,
+        )
+        scheduler.step(val_dice)
+
         if is_baseline:
-            history['train_loss'].append(t_metrics['base_loss'])
-            history['train_fine_dice'].append(t_metrics['base_dice'])
+            history["train_loss"].append(train_metrics["base_loss"])
+            history["train_fine_dice"].append(train_metrics["base_dice"])
         else:
-            history['train_loss'].append(t_metrics['loss_total'])
-            history['train_fine_dice'].append(t_metrics['dice_l3'])
-        history['val_loss'].append(v_loss)
-        history['val_fine_dice'].append(v_dice)
-        
-        print(f"\n>>> {full_exp_name} | Ep {epoch+1}/{EPOCHS} <<<")
+            history["train_loss"].append(train_metrics["loss_total"])
+            history["train_fine_dice"].append(train_metrics["dice_l3"])
+        history["val_loss"].append(val_loss)
+        history["val_fine_dice"].append(val_dice)
+
+        print(f"\n>>> {full_exp_name} | Ep {epoch + 1}/{epochs} <<<")
         if is_baseline:
-             print(f"Train | Base Loss: {t_metrics['base_loss']:.4f} | Base Dice: {t_metrics['base_dice']:.4f}")
+            print(
+                f"Train | Base Loss: {train_metrics['base_loss']:.4f} | "
+                f"Base Dice: {train_metrics['base_dice']:.4f}"
+            )
         else:
-            print(f"Train | Total Loss: {t_metrics['loss_total']:.4f} | L3 Dice: {t_metrics['dice_l3']:.4f}")
-        print(f"Val   | Loss: {v_loss:.4f} | Dice: {v_dice:.4f} | LR: {optimizer.param_groups[0]['lr']:.2e}")
-        
-        if v_dice > best_dice:
-            best_dice = v_dice
+            print(
+                f"Train | Total Loss: {train_metrics['loss_total']:.4f} | "
+                f"L3 Dice: {train_metrics['dice_l3']:.4f}"
+            )
+        print(
+            f"Val   | Loss: {val_loss:.4f} | Dice: {val_dice:.4f} | "
+            f"LR: {optimizer.param_groups[0]['lr']:.2e}"
+        )
+
+        if val_dice > best_dice:
+            best_dice = val_dice
             torch.save(model.state_dict(), save_path)
             print(">>> Best model saved!")
         print("-" * 40)
-            
-    total_duration = time.time() - total_start_time
-    print(f"{full_exp_name} Finished. Total Time: {format_time(total_duration)}")
-    plot_history(history, HISTORY_DIR, full_exp_name)
+
+    print(
+        f"{full_exp_name} finished. Total time: "
+        f"{format_time(time.time() - total_start_time)}"
+    )
+    plot_history(history, str(history_dir), full_exp_name)
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data-dir", type=Path, default=Path("data"))
+    parser.add_argument("--history-dir", type=Path, default=Path("history"))
+    parser.add_argument("--batch-size", type=int, default=16)
+    parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument("--epochs", type=int, default=50)
+    parser.add_argument("--workers", type=int, default=0)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--experiments",
+        nargs="+",
+        choices=sorted(EXPERIMENTS),
+        default=["M0_Baseline"],
+    )
+    return parser.parse_args()
+
+
+def main():
+    args = parse_args()
+    if args.batch_size <= 0 or args.lr <= 0 or args.epochs <= 0 or args.workers < 0:
+        raise ValueError("batch-size, lr, and epochs must be positive; workers must be >= 0")
+    seed_everything(args.seed)
+    for name in args.experiments:
+        mode, guidance, consistency_weight = EXPERIMENTS[name]
+        run_experiment(
+            name,
+            mode,
+            guidance,
+            consistency_weight,
+            data_dir=args.data_dir,
+            history_dir=args.history_dir,
+            batch_size=args.batch_size,
+            lr=args.lr,
+            epochs=args.epochs,
+            workers=args.workers,
+            seed=args.seed,
+        )
+    print("\nAll experiments completed.")
+
 
 if __name__ == "__main__":
-    experiments = [
-        ('M0_Baseline', 'baseline', False, 0.0),
-        # ('M1_Implicit', 'proposed', False, 0.0),
-        # ('M2_Guided',   'proposed', True,  0.0),
-        # ('M3_Proposed', 'proposed', True,  CONSISTENCY_W),
-    ]
-    for exp in experiments:
-        run_experiment(*exp)
-    print("\nAll experiments completed.")
+    main()

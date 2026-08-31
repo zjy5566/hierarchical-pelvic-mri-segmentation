@@ -1,4 +1,5 @@
 import os
+import random
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -6,9 +7,43 @@ import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.colors import ListedColormap
 
-CLASS_NAMES_L3 = {0: 'BG', 1: 'TZ', 2: 'CG'}
+CLASS_NAMES = {
+    1: {0: 'BG', 1: 'Foreground'},
+    2: {0: 'BG', 1: 'Target', 2: 'Danger'},
+    3: {0: 'BG', 1: 'TZ', 2: 'CG'},
+}
+CLASS_NAMES_L3 = CLASS_NAMES[3]
 
-def compute_per_class_metrics(pred_logits, target, n_classes=3):
+
+def seed_everything(seed=42):
+    """Seed Python, NumPy, and PyTorch for reproducible experiments."""
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+    if hasattr(torch.backends, 'cudnn'):
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+
+
+def seed_worker(worker_id):
+    """Give each DataLoader worker a deterministic NumPy/Python RNG state."""
+    del worker_id
+    worker_seed = torch.initial_seed() % (2**32)
+    np.random.seed(worker_seed)
+    random.seed(worker_seed)
+
+
+def compute_per_class_metrics(pred_logits, target, n_classes=None):
+    available_classes = pred_logits.shape[1]
+    if n_classes is None:
+        n_classes = available_classes
+    if n_classes != available_classes:
+        raise ValueError(
+            f"Requested {n_classes} metric classes for logits with "
+            f"{available_classes} channels"
+        )
     pred = torch.argmax(pred_logits, dim=1)
     smooth = 1e-5
     dice_per_class = {}
@@ -82,10 +117,18 @@ class ComboLoss(nn.Module):
         return self.focal(logits, target) + self.dice(logits, target, self.n_classes)
 
 class HierarchicalConsistencyLoss(nn.Module):
-    def __init__(self, weights=[0.2, 0.4, 1.0], consistency_weight=1.0):
+    def __init__(self, weights=None, consistency_weight=1.0):
         super(HierarchicalConsistencyLoss, self).__init__()
-        self.weights = weights
-        self.cons_w = consistency_weight
+        if weights is None:
+            weights = (0.2, 0.5, 1.0)
+        if len(weights) != 3:
+            raise ValueError("weights must contain exactly three level weights")
+        self.weights = tuple(float(weight) for weight in weights)
+        if any(weight < 0 for weight in self.weights):
+            raise ValueError("level weights must be non-negative")
+        self.cons_w = float(consistency_weight)
+        if self.cons_w < 0:
+            raise ValueError("consistency_weight must be non-negative")
         self.loss_l1 = DiceLoss()
         self.loss_l2 = ComboLoss(n_classes=3)
         self.loss_l3 = ComboLoss(n_classes=3)
@@ -158,7 +201,12 @@ def visualize_comparison(samples, save_path):
     for i, sample in enumerate(samples):
         # Normalize image to 0-1 for display
         img = sample['img'].squeeze().cpu().numpy()
-        img = (img - img.min()) / (img.max() - img.min()) 
+        img_min = img.min()
+        img_range = img.max() - img_min
+        if img_range > 0:
+            img = (img - img_min) / img_range
+        else:
+            img = np.zeros_like(img, dtype=np.float32)
         
         gt = sample['gt'].squeeze().cpu().numpy()
         

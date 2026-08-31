@@ -1,197 +1,282 @@
-import os
-import torch
-import torch.nn as nn
-from torch.utils.data import DataLoader
-import numpy as np
-import matplotlib.pyplot as plt
-from tqdm import tqdm
+"""Evaluate trained models and render qualitative L3 comparisons."""
+
+from __future__ import annotations
+
+import argparse
 import random
+from pathlib import Path
+
+import numpy as np
+import torch
+from torch.utils.data import DataLoader
+from tqdm import tqdm
 
 from data import PelvicDataset
 from model import BaseUNet, DeepSupervisionUNet
 from utils import (
-    calculate_dice, 
-    compute_per_class_metrics, 
-    visualize_comparison, 
-    CLASS_NAMES_L3
+    CLASS_NAMES,
+    compute_per_class_metrics,
+    seed_everything,
+    seed_worker,
+    visualize_comparison,
 )
 
-# === Configuration ===
-DATA_DIR = './data'
-HISTORY_DIR = './history'
-TEST_SAVE_DIR = './test_results'
-DEVICE = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
-if not os.path.exists(TEST_SAVE_DIR):
-    os.makedirs(TEST_SAVE_DIR)
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+EXPERIMENTS = {
+    "M0_Baseline": ("baseline", False),
+    "M1_Implicit": ("proposed", False),
+    "M2_Guided": ("proposed", True),
+    "M3_Proposed": ("proposed", True),
+}
+LEVEL_CLASS_COUNTS = {1: 2, 2: 3, 3: 3}
 
-def load_model(exp_name, mode, guidance, lr=1e-4, epochs=50):
-    """Helper to load a model and return it."""
+
+def _loader(dataset, batch_size, workers, seed):
+    generator = torch.Generator().manual_seed(seed)
+    return DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=workers,
+        worker_init_fn=seed_worker,
+        generator=generator,
+    )
+
+
+def load_model(
+    exp_name,
+    mode,
+    guidance,
+    history_dir,
+    device=DEVICE,
+    lr=1e-4,
+    epochs=50,
+):
+    """Load one trained model, or return ``None`` if its checkpoint is absent."""
     full_exp_name = f"{exp_name}_lr{lr}_ep{epochs}"
-    model_path = os.path.join(HISTORY_DIR, f"{full_exp_name}_best.pth")
-    
-    if not os.path.exists(model_path):
-        print(f"Warning: Model checkpoint not found at {model_path}")
+    model_path = Path(history_dir) / f"{full_exp_name}_best.pth"
+    if not model_path.is_file():
+        print(f"Warning: model checkpoint not found at {model_path}")
         return None
 
-    # Init Architecture
-    if mode == 'baseline':
-        model = BaseUNet(n_channels=1, n_classes=3, start_filts=32).to(DEVICE)
+    if mode == "baseline":
+        model = BaseUNet(n_channels=1, n_classes=3, start_filts=32).to(device)
     else:
-        model = DeepSupervisionUNet(n_channels=1, start_filts=32, use_guidance=guidance).to(DEVICE)
+        model = DeepSupervisionUNet(
+            n_channels=1,
+            start_filts=32,
+            use_guidance=guidance,
+        ).to(device)
 
-    model.load_state_dict(torch.load(model_path, map_location=DEVICE))
+    state_dict = torch.load(model_path, map_location=device, weights_only=True)
+    model.load_state_dict(state_dict)
     model.eval()
     return model
 
-def run_quantitative_eval(exp_name, mode, guidance, lr, epochs):
-    """
-    Runs quantitative evaluation (Metrics Calculation) for a SINGLE model.
-    Prints detailed tables for all hierarchy levels.
-    """
+
+def run_quantitative_eval(
+    exp_name,
+    mode,
+    guidance,
+    *,
+    data_dir,
+    history_dir,
+    lr,
+    epochs,
+    batch_size=1,
+    workers=0,
+    seed=42,
+    device=DEVICE,
+):
+    """Print per-class Dice and IoU with each level's true class count."""
     full_exp_name = f"{exp_name}_lr{lr}_ep{epochs}"
-    print(f"\n{'='*20} Quantitative Eval: {full_exp_name} {'='*20}")
-    
-    model = load_model(exp_name, mode, guidance, lr, epochs)
-    if model is None: return
+    print(f"\n{'=' * 20} Quantitative Eval: {full_exp_name} {'=' * 20}")
 
-    # Data
-    test_set = PelvicDataset(DATA_DIR, mode='test')
-    test_loader = DataLoader(test_set, batch_size=1, shuffle=False, num_workers=4)
+    model = load_model(
+        exp_name,
+        mode,
+        guidance,
+        history_dir,
+        device=device,
+        lr=lr,
+        epochs=epochs,
+    )
+    if model is None:
+        return None
 
-    # Determine Levels
-    levels = [3] if mode == 'baseline' else [1, 2, 3]
-    
-    # Metrics Container: {level: {class: {'dice': [], 'iou': []}}}
-    metrics = {lvl: {c: {'dice': [], 'iou': []} for c in range(3)} for lvl in levels}
+    test_set = PelvicDataset(data_dir, mode="test", seed=seed)
+    test_loader = _loader(test_set, batch_size, workers, seed)
+    levels = [3] if mode == "baseline" else [1, 2, 3]
+    metrics = {
+        level: {
+            class_id: {"dice": [], "iou": []}
+            for class_id in range(LEVEL_CLASS_COUNTS[level])
+        }
+        for level in levels
+    }
 
     with torch.no_grad():
-        for i, (imgs, masks) in enumerate(tqdm(test_loader, desc="Evaluating")):
-            imgs = imgs.to(DEVICE)
-            masks = [m.to(DEVICE) for m in masks]
-            
+        for imgs, masks in tqdm(test_loader, desc="Evaluating"):
+            imgs = imgs.to(device)
+            masks = [mask.to(device) for mask in masks]
             outputs = model(imgs)
-            
-            # Format outputs
-            if mode == 'baseline':
-                preds_list = [outputs]
-                targets_list = [masks[2]]
+
+            if mode == "baseline":
+                predictions = [outputs]
+                targets = [masks[2]]
             else:
-                preds_list = outputs # [L1, L2, L3]
-                targets_list = masks
+                predictions = list(outputs)
+                targets = masks
 
-            # Calculate metrics per level
-            for idx, lvl in enumerate(levels):
-                pred = preds_list[idx]
-                target = targets_list[idx]
-                d_dict, i_dict = compute_per_class_metrics(pred, target, n_classes=3)
-                
-                for c in range(3):
-                    metrics[lvl][c]['dice'].append(d_dict[c])
-                    metrics[lvl][c]['iou'].append(i_dict[c])
+            for prediction, target, level in zip(predictions, targets, levels):
+                n_classes = LEVEL_CLASS_COUNTS[level]
+                # Preserve slice-wise reporting regardless of evaluation batch
+                # size. Computing one score across the whole batch and then
+                # averaging batches would otherwise make the result depend on
+                # how slices happened to be grouped.
+                for sample_index in range(prediction.shape[0]):
+                    dice, iou = compute_per_class_metrics(
+                        prediction[sample_index : sample_index + 1],
+                        target[sample_index : sample_index + 1],
+                        n_classes=n_classes,
+                    )
+                    for class_id in range(n_classes):
+                        metrics[level][class_id]["dice"].append(dice[class_id])
+                        metrics[level][class_id]["iou"].append(iou[class_id])
 
-    # Print Report
     print(f"\n>>> Test Report: {full_exp_name} <<<")
-    for lvl in levels:
-        print(f"\n--- Hierarchy Level L{lvl} ---")
+    for level in levels:
+        print(f"\n--- Hierarchy Level L{level} ---")
         print(f"{'Class Name':<15} | {'Dice':<10} | {'IoU':<10}")
         print("-" * 45)
-        
-        mDice_fg, mIoU_fg = [], []
-        for c in range(3):
-            avg_dice = np.mean(metrics[lvl][c]['dice'])
-            avg_iou = np.mean(metrics[lvl][c]['iou'])
-            c_name = CLASS_NAMES_L3[c] if lvl == 3 else f"L{lvl}_Class_{c}"
-            
-            print(f"{c_name:<15} | {avg_dice:.4f}     | {avg_iou:.4f}")
-            if c > 0:
-                mDice_fg.append(avg_dice)
-                mIoU_fg.append(avg_iou)
-        
-        print("-" * 45)
-        print(f"{'mDice (FG)':<15} | {np.mean(mDice_fg):.4f}")
-        print(f"{'mIoU (FG)':<15} | {np.mean(mIoU_fg):.4f}")
 
-def run_qualitative_viz(configs, lr, epochs, num_samples=10):
-    """
-    Runs qualitative visualization.
-    Loads ALL models, picks RANDOM slices, and plots them side-by-side.
-    Overlay ONLY the final Level 3 result.
-    """
-    print(f"\n{'='*20} Generating Visual Comparison (All Models) {'='*20}")
-    
-    # 1. Load All Models
+        foreground_dice = []
+        foreground_iou = []
+        for class_id in range(LEVEL_CLASS_COUNTS[level]):
+            avg_dice = np.mean(metrics[level][class_id]["dice"])
+            avg_iou = np.mean(metrics[level][class_id]["iou"])
+            class_name = CLASS_NAMES[level][class_id]
+            print(f"{class_name:<15} | {avg_dice:.4f}     | {avg_iou:.4f}")
+            if class_id > 0:
+                foreground_dice.append(avg_dice)
+                foreground_iou.append(avg_iou)
+
+        print("-" * 45)
+        print(f"{'mDice (FG)':<15} | {np.mean(foreground_dice):.4f}")
+        print(f"{'mIoU (FG)':<15} | {np.mean(foreground_iou):.4f}")
+    return metrics
+
+
+def run_qualitative_viz(
+    configs,
+    *,
+    data_dir,
+    history_dir,
+    output_dir,
+    lr,
+    epochs,
+    num_samples=10,
+    seed=42,
+    device=DEVICE,
+):
+    """Render deterministic random test slices with each model's L3 output."""
+    print(f"\n{'=' * 20} Generating Visual Comparison {'=' * 20}")
     models = {}
     for name, mode, guidance in configs:
-        m = load_model(name, mode, guidance, lr, epochs)
-        if m:
-            models[name] = m # Store model with exp name as key
-
+        model = load_model(
+            name,
+            mode,
+            guidance,
+            history_dir,
+            device=device,
+            lr=lr,
+            epochs=epochs,
+        )
+        if model is not None:
+            models[name] = model
     if not models:
         print("No models loaded for visualization.")
-        return
+        return None
 
-    # 2. Pick Random Samples
-    test_set = PelvicDataset(DATA_DIR, mode='test')
+    test_set = PelvicDataset(data_dir, mode="test", seed=seed)
     total_len = len(test_set)
-    indices = random.sample(range(total_len), num_samples) if total_len > num_samples else list(range(total_len))
-    
+    sample_count = min(num_samples, total_len)
+    indices = random.Random(seed).sample(range(total_len), sample_count)
     samples_to_plot = []
 
-    # 3. Inference Loop
     with torch.no_grad():
         for idx in indices:
             img, masks = test_set[idx]
-            img = img.unsqueeze(0).to(DEVICE)
-            gt_l3 = masks[2].to(DEVICE) # Only care about L3 GT
-            
-            # Base data dictionary
-            res_dict = {
-                'img': img,
-                'gt': gt_l3
-            }
-            
-            # Predict with each model
+            img = img.unsqueeze(0).to(device)
+            result = {"img": img, "gt": masks[2].to(device)}
             for name, model in models.items():
                 outputs = model(img)
-                
-                # Extract L3 prediction
-                if isinstance(outputs, tuple): # Proposed (tuple of 3 levels)
-                    pred_l3_logits = outputs[2] 
-                else: # Baseline (single tensor)
-                    pred_l3_logits = outputs
-                
-                pred_mask = torch.argmax(pred_l3_logits, dim=1)
-                
-                # Simplify name for plot title (e.g. "M0_Baseline" -> "M0")
-                short_name = name.split('_')[0] + "_" + name.split('_')[1]
-                res_dict[short_name] = pred_mask
-            
-            samples_to_plot.append(res_dict)
+                logits_l3 = outputs[2] if isinstance(outputs, tuple) else outputs
+                result[name] = torch.argmax(logits_l3, dim=1)
+            samples_to_plot.append(result)
 
-    # 4. Save Plot
-    save_filename = f"Comparison_Overlay_lr{lr}_ep{epochs}.png"
-    save_path = os.path.join(TEST_SAVE_DIR, save_filename)
-    visualize_comparison(samples_to_plot, save_path)
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    save_path = output_dir / f"Comparison_Overlay_lr{lr}_ep{epochs}.png"
+    visualize_comparison(samples_to_plot, str(save_path))
+    return save_path
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data-dir", type=Path, default=Path("data"))
+    parser.add_argument("--history-dir", type=Path, default=Path("history"))
+    parser.add_argument("--output-dir", type=Path, default=Path("test_results"))
+    parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument("--epochs", type=int, default=50)
+    parser.add_argument("--batch-size", type=int, default=1)
+    parser.add_argument("--workers", type=int, default=0)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--num-samples", type=int, default=10)
+    parser.add_argument(
+        "--experiments",
+        nargs="+",
+        choices=sorted(EXPERIMENTS),
+        default=["M0_Baseline"],
+    )
+    return parser.parse_args()
+
+
+def main():
+    args = parse_args()
+    if args.batch_size <= 0 or args.epochs <= 0 or args.num_samples < 0:
+        raise ValueError("batch size/epochs must be positive; num-samples must be >= 0")
+    seed_everything(args.seed)
+    configs = [
+        (name, EXPERIMENTS[name][0], EXPERIMENTS[name][1])
+        for name in args.experiments
+    ]
+    for name, mode, guidance in configs:
+        run_quantitative_eval(
+            name,
+            mode,
+            guidance,
+            data_dir=args.data_dir,
+            history_dir=args.history_dir,
+            lr=args.lr,
+            epochs=args.epochs,
+            batch_size=args.batch_size,
+            workers=args.workers,
+            seed=args.seed,
+        )
+    if args.num_samples:
+        run_qualitative_viz(
+            configs,
+            data_dir=args.data_dir,
+            history_dir=args.history_dir,
+            output_dir=args.output_dir,
+            lr=args.lr,
+            epochs=args.epochs,
+            num_samples=args.num_samples,
+            seed=args.seed,
+        )
+
 
 if __name__ == "__main__":
-    # Settings (Must match training)
-    LR = 1e-4
-    EPOCHS = 50
-    
-    # Experiment Configs: (Name, Mode, Guidance)
-    test_configs = [
-        ('M0_Baseline', 'baseline', False),
-        # ('M1_Implicit', 'proposed', False),
-        # ('M2_Guided',   'proposed', True),
-        # ('M3_Proposed', 'proposed', True)
-    ]
-    
-    # Step 1: Quantitative Evaluation (Metrics Table for EACH model)
-    # This ensures no results are omitted.
-    for name, mode, guide in test_configs:
-        run_quantitative_eval(name, mode, guide, LR, EPOCHS)
-        
-    # Step 2: Qualitative Visualization (Overlay comparison of ALL models)
-    # Random 10 slices, L3 overlay only.
-    run_qualitative_viz(test_configs, LR, EPOCHS, num_samples=10)
+    main()

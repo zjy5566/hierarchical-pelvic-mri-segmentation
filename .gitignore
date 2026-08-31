@@ -53,4 +53,5 @@ results/
 
 # Curated README documentation assets
 !assets/
-!assets/*.jpg
+!assets/hierarchical-unet-architecture.jpg
+!assets/segmentation-comparison.jpg
