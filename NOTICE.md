@@ -1,5 +1,7 @@
 # Provenance and exclusions
 
+[简体中文](NOTICE.zh-CN.md)
+
 The project began from Python source in the author's specified
 `cw2-pt(1)/cw2-pt` folder. The current public version adds defensive data
 pairing and validation, deterministic controls, command-line options, corrected

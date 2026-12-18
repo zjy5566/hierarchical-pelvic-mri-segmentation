@@ -1,5 +1,7 @@
 # Security policy
 
+[简体中文](SECURITY.zh-CN.md)
+
 This repository is research software and is not clinically validated. It must
 not be used for diagnosis, treatment, or other safety-critical decisions.
 

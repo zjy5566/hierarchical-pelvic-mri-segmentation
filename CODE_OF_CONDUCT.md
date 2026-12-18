@@ -1,5 +1,7 @@
 # Code of conduct
 
+[简体中文](CODE_OF_CONDUCT.zh-CN.md)
+
 ## Our standard
 
 Be respectful, constructive, and precise. Welcome questions made in good faith,

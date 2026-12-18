@@ -1,5 +1,7 @@
 # Hierarchical Pelvic MRI Segmentation
 
+[简体中文](README.zh-CN.md)
+
 [![CI](https://github.com/zjy5566/hierarchical-pelvic-mri-segmentation/actions/workflows/ci.yml/badge.svg)](https://github.com/zjy5566/hierarchical-pelvic-mri-segmentation/actions/workflows/ci.yml)
 [![License: MIT (code)](https://img.shields.io/badge/code%20license-MIT-blue.svg)](LICENSE)
 

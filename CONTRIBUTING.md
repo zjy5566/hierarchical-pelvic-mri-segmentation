@@ -1,5 +1,7 @@
 # Contributing
 
+[简体中文](CONTRIBUTING.zh-CN.md)
+
 Thank you for helping improve this research-code repository. Bug fixes,
 documentation corrections, tests, and small reproducibility improvements are
 welcome. Please discuss substantial changes in an issue before opening a pull
